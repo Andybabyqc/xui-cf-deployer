@@ -38,7 +38,7 @@ def call_json_api(
     data: Optional[Dict[str, Any]] = None,
     timeout: int = 20,
     exit_on_http_error: bool = True,
-):
+) -> Dict[str, Any]:
     payload = None
     if data is not None:
         payload = json.dumps(data).encode("utf-8")
@@ -55,7 +55,11 @@ def call_json_api(
             sys.exit(1)
         if body:
             try:
-                return json.loads(body)
+                parsed = json.loads(body)
+                if isinstance(parsed, dict):
+                    parsed["success"] = False
+                    return parsed
+                return {"success": False, "errors": [{"message": body}]}
             except json.JSONDecodeError:
                 return {"success": False, "errors": [{"message": body}]}
         return {"success": False, "errors": [{"message": f"HTTP {e.code}"}]}
@@ -63,11 +67,11 @@ def call_json_api(
         exit_error(f"网络错误: {e}")
 
     if not body:
-        return {}
+        return {"success": False, "errors": [{"message": "API 返回空响应"}]}
     try:
         return json.loads(body)
     except json.JSONDecodeError:
-        return {"raw": body}
+        return {"success": False, "errors": [{"message": "API 返回非JSON数据", "raw": body}]}
 
 
 def call_cf_api(
@@ -96,12 +100,65 @@ def get_public_ipv4() -> str:
                 ip_text = resp.read().decode("utf-8").strip()
             ipaddress.IPv4Address(ip_text)
             return ip_text
-        except error.HTTPError as e:
-            print(e.read().decode("utf-8", errors="ignore"))
-            sys.exit(1)
+        except error.HTTPError:
+            continue
         except Exception:
             continue
     exit_error("获取公网 IPv4 失败")
+
+
+def get_public_ipv6() -> str:
+    providers = [
+        "https://api64.ipify.org",
+        "https://ipv6.icanhazip.com",
+        "https://ifconfig.co",
+        "https://api6.ipify.org",
+    ]
+    for url in providers:
+        try:
+            with request.urlopen(url, timeout=8) as resp:
+                ip_text = resp.read().decode("utf-8").strip()
+            ipaddress.IPv6Address(ip_text)
+            return ip_text
+        except error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore")
+            try:
+                ipaddress.IPv6Address(body.strip())
+                return body.strip()
+            except Exception:
+                continue
+        except Exception:
+            continue
+    return ""
+
+
+def detect_network_stack() -> Dict[str, Any]:
+    ipv4 = ""
+    ipv6 = ""
+    has_ipv4 = False
+    has_ipv6 = False
+    
+    try:
+        ipv4 = get_public_ipv4()
+        has_ipv4 = bool(ipv4)
+    except SystemExit:
+        pass
+    except Exception:
+        pass
+    
+    try:
+        ipv6 = get_public_ipv6()
+        has_ipv6 = bool(ipv6)
+    except Exception:
+        pass
+    
+    return {
+        "ipv4": has_ipv4,
+        "ipv6": has_ipv6,
+        "dual_stack": has_ipv4 and has_ipv6,
+        "ipv4_address": ipv4,
+        "ipv6_address": ipv6,
+    }
 
 
 def find_best_zone(domain: str, zones: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -119,8 +176,9 @@ def find_best_zone(domain: str, zones: List[Dict[str, Any]]) -> Optional[Dict[st
 
 def fetch_all_zones(headers: Dict[str, str]) -> List[Dict[str, Any]]:
     page = 1
+    max_pages = 100
     zones: List[Dict[str, Any]] = []
-    while True:
+    while page <= max_pages:
         endpoint = f"/zones?per_page=100&page={page}"
         result = call_json_api("GET", f"{CF_API_BASE}{endpoint}", headers=headers)
         if not result.get("success", False):
@@ -129,25 +187,43 @@ def fetch_all_zones(headers: Dict[str, str]) -> List[Dict[str, Any]]:
             sys.exit(1)
         zones.extend(result.get("result", []))
         info = result.get("result_info") or {}
-        total_pages = int(info.get("total_pages") or 1)
+        try:
+            total_pages = int(info.get("total_pages", 1))
+        except (TypeError, ValueError):
+            total_pages = 1
+        if total_pages <= 0:
+            total_pages = 1
         if page >= total_pages:
             break
         page += 1
     return zones
 
 
-def get_dns_record(zone_id: str, domain: str, headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
-    q = parse.urlencode({"type": "A", "name": domain})
+def get_dns_record(zone_id: str, domain: str, headers: Dict[str, str], record_type: str = "A") -> Optional[Dict[str, Any]]:
+    q = parse.urlencode({"type": record_type, "name": domain})
     existing = call_cf_api("GET", f"/zones/{zone_id}/dns_records?{q}", headers=headers)
     if existing:
         return existing[0]
     return None
 
 
+def detect_record_type(ip: str) -> str:
+    try:
+        ipaddress.IPv4Address(ip)
+        return "A"
+    except ValueError:
+        try:
+            ipaddress.IPv6Address(ip)
+            return "AAAA"
+        except ValueError:
+            exit_error(f"无效的IP地址: {ip}")
+
+
 def upsert_dns_record(zone_id: str, domain: str, ip: str, headers: Dict[str, str]) -> str:
-    existing = get_dns_record(zone_id, domain, headers)
+    record_type = detect_record_type(ip)
+    existing = get_dns_record(zone_id, domain, headers, record_type)
     payload = {
-        "type": "A",
+        "type": record_type,
         "name": domain,
         "content": ip,
         "proxied": True,
@@ -283,25 +359,24 @@ def load_existing_ports(conn: sqlite3.Connection) -> Set[int]:
     cursor = conn.cursor()
     try:
         cursor.execute("SELECT port FROM inbounds")
+        ports = set()
+        for row in cursor.fetchall():
+            try:
+                ports.add(int(row[0]))
+            except Exception:
+                continue
+        return ports
     except sqlite3.Error:
         return set()
-    ports = set()
-    for row in cursor.fetchall():
-        try:
-            ports.add(int(row[0]))
-        except Exception:
-            continue
-    return ports
+    finally:
+        cursor.close()
 
 
 def random_ports(count: int, existing: Set[int]) -> List[int]:
-    selected = set()
-    while len(selected) < count:
-        p = random.randint(PORT_MIN, PORT_MAX)
-        if p in existing or p in selected:
-            continue
-        selected.add(p)
-    return list(selected)
+    pool = set(range(PORT_MIN, PORT_MAX + 1)) - existing
+    if len(pool) < count:
+        exit_error(f"可用端口不足: 需要 {count} 个，仅剩 {len(pool)} 个")
+    return random.sample(list(pool), count)
 
 
 def parse_protocol_selection(raw: str) -> List[str]:
@@ -388,6 +463,7 @@ def insert_inbounds(
         exit_error(str(e))
 
     try:
+        conn.execute("BEGIN TRANSACTION")
         schema = get_inbounds_schema(conn)
         if not schema:
             exit_error("未找到 inbounds 表")
@@ -439,13 +515,19 @@ def insert_inbounds(
         conn.commit()
         return inserted_ids
     except sqlite3.Error as e:
+        conn.rollback()
         print(str(e))
         sys.exit(1)
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
 def delete_inbounds(db_path: str, inbound_ids: List[int], tags: List[str]) -> None:
+    if not inbound_ids and not tags:
+        return
     try:
         conn = sqlite3.connect(db_path)
     except sqlite3.Error as e:
@@ -456,7 +538,7 @@ def delete_inbounds(db_path: str, inbound_ids: List[int], tags: List[str]) -> No
         if inbound_ids:
             placeholders = ",".join(["?"] * len(inbound_ids))
             cursor.execute(f"DELETE FROM inbounds WHERE id IN ({placeholders})", inbound_ids)
-        elif tags:
+        if tags:
             placeholders = ",".join(["?"] * len(tags))
             cursor.execute(f"DELETE FROM inbounds WHERE tag IN ({placeholders})", tags)
         conn.commit()
@@ -468,28 +550,34 @@ def delete_inbounds(db_path: str, inbound_ids: List[int], tags: List[str]) -> No
 
 
 def restart_xui() -> None:
-    try:
-        result = subprocess.run(
-            ["systemctl", "restart", "x-ui"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        if result.stderr.strip():
-            print(result.stderr.strip())
-    except subprocess.CalledProcessError as e:
-        stderr = (e.stderr or "").strip()
-        stdout = (e.stdout or "").strip()
-        if stderr:
-            print(stderr)
-        elif stdout:
-            print(stdout)
-        else:
-            print(str(e))
-        sys.exit(1)
+    methods = [
+        ["systemctl", "restart", "x-ui"],
+        ["service", "x-ui", "restart"],
+        ["/etc/init.d/x-ui", "restart"],
+    ]
+    last_error = ""
+    for cmd in methods:
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if result.stderr.strip():
+                print(result.stderr.strip())
+            return
+        except subprocess.CalledProcessError as e:
+            stderr = (e.stderr or "").strip()
+            stdout = (e.stdout or "").strip()
+            last_error = stderr or stdout or str(e)
+        except FileNotFoundError:
+            last_error = f"命令不存在: {cmd[0]}"
+            continue
+    exit_error(f"无法重启 x-ui 服务: {last_error}")
 
 
-def build_links(user_uuid: str, domain: str, routes: List[Dict[str, Any]]) -> Dict[str, str]:
+def build_links(user_uuid: str, domain: str, routes: List[Dict[str, Any]], domain_v6: str = "") -> Dict[str, str]:
     base_url = f"https://yx-auto.pages.dev/{user_uuid}/sub"
     common = {
         "domain": domain,
@@ -498,6 +586,9 @@ def build_links(user_uuid: str, domain: str, routes: List[Dict[str, Any]]) -> Di
         "egi": "no",
         "dkby": "yes",
     }
+    
+    if domain_v6 and domain_v6 != domain:
+        common["domain6"] = domain_v6
 
     links = {}
     for route in routes:
@@ -523,7 +614,58 @@ def load_last_state() -> Optional[Dict[str, Any]]:
         exit_error(f"读取上次配置失败: {e}")
     if not isinstance(data, dict):
         return None
+    
+    if data.get("version", 1) == 1:
+        print("检测到旧版本状态文件，正在迁移到双栈格式...")
+        data = migrate_state_v1_to_v2(data)
+    
     return data
+
+
+def migrate_state_v1_to_v2(state: Dict[str, Any]) -> Dict[str, Any]:
+    old_record_id = state.get("managed_dns_record_id", "")
+    old_dns_backup = state.get("dns_backup", {})
+    
+    new_state = dict(state)
+    new_state["version"] = 2
+    
+    if "network_stack" not in new_state:
+        new_state["network_stack"] = {
+            "ipv4": True,
+            "ipv6": False,
+            "dual_stack": False,
+            "ipv4_address": "",
+            "ipv6_address": "",
+        }
+    
+    if "managed_dns_record_ids" not in new_state:
+        new_state["managed_dns_record_ids"] = {
+            "dns_record_id_a": old_record_id,
+            "dns_record_id_aaaa": "",
+        }
+    
+    is_old_format = "existed" in old_dns_backup and "record" in old_dns_backup
+    if "dns_backup_ipv4" not in new_state.get("dns_backup", {}):
+        if is_old_format:
+            new_state["dns_backup"] = {
+                "dns_backup_ipv4": old_dns_backup,
+                "dns_backup_ipv6": {"existed": False, "record": {}},
+            }
+        else:
+            new_state["dns_backup"] = old_dns_backup if old_dns_backup else {
+                "dns_backup_ipv4": {"existed": False, "record": {}},
+                "dns_backup_ipv6": {"existed": False, "record": {}},
+            }
+    
+    try:
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(new_state, f, ensure_ascii=False)
+        os.chmod(STATE_PATH, 0o600)
+        print("状态文件已迁移到版本 2")
+    except OSError as e:
+        print(f"警告: 状态文件迁移失败: {e}")
+    
+    return new_state
 
 
 def save_last_state(state: Dict[str, Any]) -> None:
@@ -543,13 +685,15 @@ def remove_last_state() -> None:
         exit_error(f"删除上次配置记录失败: {e}")
 
 
-def save_last_links_snapshot(domain: str, user_uuid: str, links: Dict[str, str], order: List[str]) -> None:
+def save_last_links_snapshot(domain: str, user_uuid: str, links: Dict[str, str], order: List[str], domain_v6: str = "") -> None:
     lines = [
         "上次生成订阅",
         f"域名: {domain}",
-        f"UUID: {user_uuid}",
-        "",
     ]
+    if domain_v6 and domain_v6 != domain:
+        lines.append(f"IPv6域名: {domain_v6}")
+    lines.append(f"UUID: {user_uuid}")
+    lines.append("")
     for protocol in order:
         link = links.get(protocol)
         if link:
@@ -717,11 +861,12 @@ def print_last_links() -> None:
         legacy_domain = str(state.get("domain", "")).strip()
         legacy_uuid = str(state.get("uuid", "")).strip()
         legacy_routes = state.get("routes")
+        legacy_domain_v6 = str(state.get("domain_v6", "")).strip()
         if legacy_domain and legacy_uuid and isinstance(legacy_routes, list) and legacy_routes:
-            links = build_links(legacy_uuid, legacy_domain, legacy_routes)
+            links = build_links(legacy_uuid, legacy_domain, legacy_routes, legacy_domain_v6)
             order = state.get("selected_protocols") or [r.get("protocol") for r in legacy_routes]
             order = [str(p).lower() for p in order if str(p).lower() in links]
-            save_last_links_snapshot(legacy_domain, legacy_uuid, links, order)
+            save_last_links_snapshot(legacy_domain, legacy_uuid, links, order, legacy_domain_v6)
             for protocol in order:
                 print(f"{PROTOCOL_LABEL.get(protocol, protocol.upper())}订阅 {links[protocol]}")
             return
@@ -733,9 +878,12 @@ def print_last_links() -> None:
     domain = input("未找到缓存，请输入绑定域名用于旧版兼容拼接: ").strip()
     if not domain:
         exit_error("域名不能为空")
-    links = build_links(str(recovered["uuid"]), domain, recovered["routes"])
+    domain_v6 = input("IPv6域名 (留空表示与IPv4相同): ").strip()
+    if not domain_v6:
+        domain_v6 = domain
+    links = build_links(str(recovered["uuid"]), domain, recovered["routes"], domain_v6)
     order = recovered["selected_protocols"]
-    save_last_links_snapshot(domain, str(recovered["uuid"]), links, order)
+    save_last_links_snapshot(domain, str(recovered["uuid"]), links, order, domain_v6)
     for protocol in order:
         if protocol in links:
             print(f"{PROTOCOL_LABEL[protocol]}订阅 {links[protocol]}")
@@ -744,43 +892,83 @@ def print_last_links() -> None:
 def restore_dns_record(
     zone_id: str,
     domain: str,
+    domain_v6: str,
     headers: Dict[str, str],
     dns_backup: Optional[Dict[str, Any]],
-    managed_dns_record_id: str,
+    managed_dns_record_ids: Dict[str, str],
 ) -> None:
-    existed = bool((dns_backup or {}).get("existed"))
-    record = (dns_backup or {}).get("record") or {}
-    if existed:
-        record_id = str(record.get("id", "")).strip()
+    dns_backup_data = dns_backup or {}
+    
+    record_type_a = "A"
+    backup_key_a = "dns_backup_ipv4"
+    record_id_key_a = "dns_record_id_a"
+    
+    existed_a = bool(dns_backup_data.get(backup_key_a, {}).get("existed"))
+    record_a = dns_backup_data.get(backup_key_a, {}).get("record") or {}
+    
+    if existed_a:
+        record_id = str(record_a.get("id", "")).strip()
         if not record_id:
-            current = get_dns_record(zone_id, domain, headers)
+            current = get_dns_record(zone_id, domain, headers, record_type_a)
             if current:
                 record_id = str(current.get("id", "")).strip()
+        if record_id:
+            payload = {
+                "type": record_a.get("type", record_type_a),
+                "name": record_a.get("name", domain),
+                "content": record_a.get("content", ""),
+                "proxied": bool(record_a.get("proxied", False)),
+                "ttl": int(record_a.get("ttl", 1)),
+            }
+            if payload["content"]:
+                call_cf_api("PUT", f"/zones/{zone_id}/dns_records/{record_id}", headers=headers, data=payload)
+    else:
+        record_id = managed_dns_record_ids.get(record_id_key_a, "").strip()
         if not record_id:
-            return
-        payload = {
-            "type": record.get("type", "A"),
-            "name": record.get("name", domain),
-            "content": record.get("content", ""),
-            "proxied": bool(record.get("proxied", False)),
-            "ttl": int(record.get("ttl", 1)),
-        }
-        if not payload["content"]:
-            return
-        call_cf_api("PUT", f"/zones/{zone_id}/dns_records/{record_id}", headers=headers, data=payload)
-        return
-
-    record_id = managed_dns_record_id.strip()
-    if not record_id:
-        current = get_dns_record(zone_id, domain, headers)
-        if current:
-            record_id = str(current.get("id", "")).strip()
-    if record_id:
-        call_cf_api("DELETE", f"/zones/{zone_id}/dns_records/{record_id}", headers=headers)
+            current = get_dns_record(zone_id, domain, headers, record_type_a)
+            if current:
+                record_id = str(current.get("id", "")).strip()
+        if record_id:
+            call_cf_api("DELETE", f"/zones/{zone_id}/dns_records/{record_id}", headers=headers)
+    
+    record_type_aaaa = "AAAA"
+    backup_key_aaaa = "dns_backup_ipv6"
+    record_id_key_aaaa = "dns_record_id_aaaa"
+    
+    existed_aaaa = bool(dns_backup_data.get(backup_key_aaaa, {}).get("existed"))
+    record_aaaa = dns_backup_data.get(backup_key_aaaa, {}).get("record") or {}
+    
+    if existed_aaaa:
+        record_id = str(record_aaaa.get("id", "")).strip()
+        if not record_id:
+            current = get_dns_record(zone_id, domain_v6, headers, record_type_aaaa)
+            if current:
+                record_id = str(current.get("id", "")).strip()
+        if record_id:
+            payload = {
+                "type": record_aaaa.get("type", record_type_aaaa),
+                "name": record_aaaa.get("name", domain_v6),
+                "content": record_aaaa.get("content", ""),
+                "proxied": bool(record_aaaa.get("proxied", False)),
+                "ttl": int(record_aaaa.get("ttl", 1)),
+            }
+            if payload["content"]:
+                call_cf_api("PUT", f"/zones/{zone_id}/dns_records/{record_id}", headers=headers, data=payload)
+    else:
+        record_id = managed_dns_record_ids.get(record_id_key_aaaa, "").strip()
+        if not record_id:
+            current = get_dns_record(zone_id, domain_v6, headers, record_type_aaaa)
+            if current:
+                record_id = str(current.get("id", "")).strip()
+        if record_id:
+            call_cf_api("DELETE", f"/zones/{zone_id}/dns_records/{record_id}", headers=headers)
 
 
 def uninstall_last_config(state: Dict[str, Any], headers: Dict[str, str]) -> None:
     domain = str(state.get("domain", "")).strip()
+    domain_v6 = str(state.get("domain_v6", "")).strip()
+    if not domain_v6:
+        domain_v6 = domain
     zone_id = str(state.get("zone_id", "")).strip()
     if not domain or not zone_id:
         exit_error("上次配置缺少 domain 或 zone_id，无法卸载")
@@ -799,9 +987,13 @@ def uninstall_last_config(state: Dict[str, Any], headers: Dict[str, str]) -> Non
     restore_dns_record(
         zone_id=zone_id,
         domain=domain,
+        domain_v6=domain_v6,
         headers=headers,
         dns_backup=state.get("dns_backup"),
-        managed_dns_record_id=str(state.get("managed_dns_record_id", "")),
+        managed_dns_record_ids={
+            "dns_record_id_a": str(state.get("managed_dns_record_ids", {}).get("dns_record_id_a", "")),
+            "dns_record_id_aaaa": str(state.get("managed_dns_record_ids", {}).get("dns_record_id_aaaa", "")),
+        },
     )
 
     inbound_ids: List[int] = []
@@ -844,7 +1036,12 @@ def main() -> None:
         last_domain = str(last_state.get("domain", "未知域名"))
         exit_error(f"检测到上次配置({last_domain})，请先执行卸载")
 
-    domain = input("绑定域名: ").strip()
+    domain = input("绑定域名 (IPv4): ").strip()
+    domain_v6 = input("绑定域名 (IPv6，留空表示与IPv4相同): ").strip()
+    
+    if not domain_v6:
+        domain_v6 = domain
+    
     cf_email = input("Cloudflare 邮箱: ").strip()
     cf_key = getpass("Cloudflare Global API Key: ").strip()
     selected_protocols = parse_protocol_selection(
@@ -886,47 +1083,155 @@ def main() -> None:
         exit_error(f"无法匹配该域名对应的 Zone: {domain}")
 
     zone_id = zone["id"]
-    public_ip = get_public_ipv4()
-    dns_before = get_dns_record(zone_id, domain, headers)
+    
+    print("\n正在检测网络环境...")
+    network = detect_network_stack()
+    
+    if network["ipv4"]:
+        print(f"✓ IPv4 可用: {network['ipv4_address']}")
+    else:
+        print("✗ IPv4 不可用")
+    
+    if network["ipv6"]:
+        print(f"✓ IPv6 可用: {network['ipv6_address']}")
+    else:
+        print("✗ IPv6 不可用")
+    
+    if not network["ipv4"] and not network["ipv6"]:
+        exit_error("错误: 未检测到任何公网IP地址")
+    
+    if network["dual_stack"]:
+        print("\n✓ 检测到双栈网络环境")
+        print("\n双栈优选策略:")
+        print("  • 客户端可通过 IPv4 或 IPv6 访问 Cloudflare 边缘节点")
+        print("  • Cloudflare 回源优先使用 IPv4（A记录）")
+        print("  • 如果 IPv4 不可用，自动切换到 IPv6（AAAA记录）")
+        print("  • 节点订阅链接同时支持 IPv4 和 IPv6 客户端")
+    elif network["ipv6"]:
+        print("\n! 仅检测到 IPv6，将仅配置 AAAA 记录")
+    
+    dns_backup = {}
+    managed_dns_record_ids = {}
+    
+    if network["ipv4"]:
+        print(f"\n正在配置 IPv4 DNS 记录 ({domain})...")
+        dns_before_v4 = get_dns_record(zone_id, domain, headers, "A")
+        managed_dns_record_ids["dns_record_id_a"] = upsert_dns_record(zone_id, domain, network["ipv4_address"], headers)
+        dns_backup["dns_backup_ipv4"] = {
+            "existed": dns_before_v4 is not None,
+            "record": dns_before_v4,
+        }
+    
+    if network["ipv6"]:
+        print(f"正在配置 IPv6 DNS 记录 ({domain_v6})...")
+        dns_before_v6 = get_dns_record(zone_id, domain_v6, headers, "AAAA")
+        managed_dns_record_ids["dns_record_id_aaaa"] = upsert_dns_record(zone_id, domain_v6, network["ipv6_address"], headers)
+        dns_backup["dns_backup_ipv6"] = {
+            "existed": dns_before_v6 is not None,
+            "record": dns_before_v6,
+        }
+    
     ssl_before = get_ssl_mode(zone_id, headers)
     origin_rules_before = get_origin_rules(zone_id, headers)
 
-    inbound_ids = insert_inbounds(DB_PATH, user_uuid=user_uuid, short_id=short_id, routes=routes)
-    restart_xui()
+    inbound_ids: List[int] = []
+    try:
+        inbound_ids = insert_inbounds(DB_PATH, user_uuid=user_uuid, short_id=short_id, routes=routes)
+        restart_xui()
 
-    managed_dns_record_id = upsert_dns_record(zone_id, domain, public_ip, headers)
-    set_ssl_mode(zone_id, headers, "flexible")
-    apply_origin_rules(zone_id, headers, routes)
+        set_ssl_mode(zone_id, headers, "flexible")
+        apply_origin_rules(zone_id, headers, routes)
 
-    links = build_links(user_uuid, domain, routes)
-    save_last_links_snapshot(domain=domain, user_uuid=user_uuid, links=links, order=selected_protocols)
+        links = build_links(user_uuid, domain, routes, domain_v6)
+        save_last_links_snapshot(domain=domain, user_uuid=user_uuid, links=links, order=selected_protocols, domain_v6=domain_v6)
 
-    save_last_state(
-        {
-            "version": 1,
-            "domain": domain,
-            "zone_id": zone_id,
-            "uuid": user_uuid,
-            "short_id": short_id,
-            "routes": routes,
-            "inbound_ids": inbound_ids,
-            "tags": [f"{short_id}-{p}" for p in selected_protocols],
-            "managed_dns_record_id": managed_dns_record_id,
-            "dns_backup": {
-                "existed": dns_before is not None,
-                "record": dns_before,
-            },
-            "ssl_backup": ssl_before,
-            "origin_rules_backup": origin_rules_before,
-            "links": links,
-            "selected_protocols": selected_protocols,
-        }
-    )
+        save_last_state(
+            {
+                "version": 2,
+                "domain": domain,
+                "domain_v6": domain_v6 if domain_v6 != domain else "",
+                "zone_id": zone_id,
+                "uuid": user_uuid,
+                "short_id": short_id,
+                "routes": routes,
+                "inbound_ids": inbound_ids,
+                "tags": [f"{short_id}-{p}" for p in selected_protocols],
+                "network_stack": {
+                    "ipv4": network["ipv4"],
+                    "ipv6": network["ipv6"],
+                    "dual_stack": network["dual_stack"],
+                    "ipv4_address": network["ipv4_address"],
+                    "ipv6_address": network["ipv6_address"],
+                },
+                "managed_dns_record_ids": managed_dns_record_ids,
+                "dns_backup": dns_backup,
+                "ssl_backup": ssl_before,
+                "origin_rules_backup": origin_rules_before,
+                "links": links,
+                "selected_protocols": selected_protocols,
+            }
+        )
 
-    print("成功")
-    print(f"已保存订阅到 {LAST_LINKS_PATH}")
-    for protocol in selected_protocols:
-        print(f"{PROTOCOL_LABEL[protocol]}订阅 {links[protocol]}")
+        print("\n" + "="*60)
+        print("部署成功！")
+        print("="*60)
+        print(f"\n网络模式: {'双栈 (IPv4 + IPv6)' if network['dual_stack'] else ('IPv6 Only' if network['ipv6'] else 'IPv4 Only')}")
+        if network["ipv4"]:
+            print(f"IPv4 域名: {domain}")
+            print(f"IPv4 地址: {network['ipv4_address']}")
+        if network["ipv6"]:
+            print(f"IPv6 域名: {domain_v6}")
+            print(f"IPv6 地址: {network['ipv6_address']}")
+        print(f"\n已保存订阅到 {LAST_LINKS_PATH}")
+        print("\n订阅链接:")
+        for protocol in selected_protocols:
+            print(f"  {PROTOCOL_LABEL[protocol]}: {links[protocol]}")
+        print("\n" + "="*60)
+    except Exception as e:
+        print(f"\n部署失败: {e}")
+        print("正在回滚已执行的步骤...")
+        
+        if inbound_ids:
+            try:
+                delete_inbounds(DB_PATH, inbound_ids, [])
+                restart_xui()
+                print("已回滚: 删除 x-ui 入站规则并重启服务")
+            except Exception as rollback_error:
+                print(f"回滚失败: {rollback_error}")
+        
+        if network.get("ipv4"):
+            try:
+                record_id = managed_dns_record_ids.get("dns_record_id_a", "")
+                if record_id:
+                    call_cf_api("DELETE", f"/zones/{zone_id}/dns_records/{record_id}", headers=headers)
+                    print("已回滚: 删除 IPv4 DNS 记录")
+            except Exception:
+                pass
+        
+        if network.get("ipv6"):
+            try:
+                record_id = managed_dns_record_ids.get("dns_record_id_aaaa", "")
+                if record_id:
+                    call_cf_api("DELETE", f"/zones/{zone_id}/dns_records/{record_id}", headers=headers)
+                    print("已回滚: 删除 IPv6 DNS 记录")
+            except Exception:
+                pass
+        
+        try:
+            current_rules = get_origin_rules(zone_id, headers)
+            put_origin_rules(zone_id, headers, strip_managed_origin_rules(current_rules))
+            print("已回滚: 恢复 Origin Rules")
+        except Exception:
+            pass
+        
+        try:
+            if ssl_before:
+                set_ssl_mode(zone_id, headers, ssl_before)
+                print("已回滚: 恢复 SSL 模式")
+        except Exception:
+            pass
+        
+        exit_error("\n部署已回滚，请检查错误信息后重试")
 
 
 if __name__ == "__main__":
